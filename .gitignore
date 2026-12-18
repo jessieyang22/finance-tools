@@ -1,0 +1,5 @@
+saas_report_*.txt
+macro_report_*.txt
+sec_filing_report_*.txt
+__pycache__/
+momentum_backtest_results.png

@@ -1,348 +1,240 @@
 #!/usr/bin/env python3
 """
-Jessica Yang — SaaS Coverage Monitor
-======================================
-Tracks a 6-company SaaS coverage universe: HUBS, CRM, NOW, DDOG, SNOW, ADBE.
+SaaS Coverage Monitor
+=====================
+Six-company SaaS coverage universe: HUBS, CRM, NOW, DDOG, SNOW, ADBE.
 
-Pulls live prices from Yahoo Finance (no API key required).
-Fundamentals (NRR, margins, EV/NTM Rev) are hardcoded from the most recent
-earnings releases and updated each quarter.
+What is live and what is not:
+  * Price, day change, 52-week range       Yahoo Finance chart API, every run
+  * LTM revenue, growth, margins, shares,
+    cash, debt                             SEC EDGAR XBRL, latest 10-Q or 10-K, every run
+  * EV / LTM revenue, EV / NTM revenue     computed from the two above, every run
+  * Retention metrics, theses              written by hand, each with an as_of date
 
-Run any time:
+Anything with a period end or as_of date older than a quarter prints a STALE banner.
+
+Run:
+    pip install requests
+    export SEC_USER_AGENT="Your Name your@email.com"   # SEC asks clients to identify themselves
     python saas_coverage_monitor.py
-
-Coverage started: September 2025
-Last fundamentals update: Q4 2025 / FY2025 earnings
 """
 
-import requests
-import time
-from datetime import datetime
-from typing import Optional
+from datetime import date, datetime
 
-HEADERS = {"User-Agent": "Jessica Yang yangjessie7@gmail.com"}
+import edgar
 
 # ─────────────────────────────────────────────────────────────
 # COVERAGE UNIVERSE
-# Fundamentals updated from Q4 2025 / FY2025 earnings releases
+# cash_tags / debt_tags: the XBRL balance-sheet tags that make up cash and
+# debt for EV. Companies tag these differently, so each one is listed and
+# the values used are printed in the report.
+#
+# retention: hand-entered from earnings releases. NRR (net revenue retention)
+# and a renewal rate measure different things, so `kind` keeps them apart and
+# only NRR goes into the universe average.
 # ─────────────────────────────────────────────────────────────
+
+THESIS_AS_OF = "2026-04-01"
 
 COVERAGE = [
     {
-        "ticker":       "HUBS",
-        "name":         "HubSpot",
-        "view":         "BUY",
-        "conviction":   4,          # out of 5
-        # Fundamentals (Q4 2025)
-        "ltm_rev":      3.13,       # LTM revenue $B
-        "rev_growth":   19,         # YoY revenue growth %
-        "nrr":          105,        # Net Revenue Retention %
-        "gross_margin": 84,
-        "fcf_margin":   19,
-        "ev_ntm_rev":   9.0,        # EV / NTM Revenue multiple
-        # Thesis
-        "thesis":       "AI-native CRM leader in SMB upgrade cycle. Breeze AI agents embedded platform-wide. "
-                        "Key Q1 question: does RPO inflect as usage-based pricing ramps?",
-        "bull":         "289K customers, Breeze AI shipping, FY26 guide $3.69–3.70B (+18%)",
-        "bear":         "NRR drifted 110% → 105%; Salesforce Agentforce competition intensifying",
-        "watch":        "Q1 earnings May 6–8 — RPO growth and NRR floor",
-        "next_earnings":"May 6–8, 2026",
+        "ticker": "HUBS", "name": "HubSpot", "cik": 1404655,
+        "cash_tags": ["CashAndCashEquivalentsAtCarryingValue", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+        "debt_tags": ["ConvertibleNotesPayableCurrent", "ConvertibleLongTermNotesPayable"],
+        "retention": {"kind": "NRR", "value": 105, "period": "2025-12-31"},
+        "view": "BUY", "conviction": 4,
+        "thesis": "AI-native CRM leader in SMB upgrade cycle. Breeze AI agents embedded platform-wide. "
+                  "Key Q1 question: does RPO inflect as usage-based pricing ramps?",
+        "bull": "289K customers, Breeze AI shipping, FY26 guide $3.69-3.70B (+18%)",
+        "bear": "NRR drifted 110% to 105%. Salesforce Agentforce competition intensifying",
     },
     {
-        "ticker":       "CRM",
-        "name":         "Salesforce",
-        "view":         "HOLD",
-        "conviction":   2,
-        "ltm_rev":      37.9,
-        "rev_growth":   9,
-        "nrr":          110,
-        "gross_margin": 77,
-        "fcf_margin":   33,
-        "ev_ntm_rev":   6.5,
-        "thesis":       "Agentforce is credible — $900M+ pipeline, 5K+ deals. Bull case requires "
-                        "consumption revenue to show up in FY26 numbers.",
-        "bull":         "Agentforce + Data Cloud flywheel; FCF margin 33% = exceptional cash at scale",
-        "bear":         "Only 9% growth on $37.9B base; Agentforce revenue not yet in reported metrics",
-        "watch":        "FY27 guidance — does Agentforce drive re-acceleration above 10%?",
-        "next_earnings":"May 28, 2026 (est.)",
+        "ticker": "CRM", "name": "Salesforce", "cik": 1108524,
+        "cash_tags": ["CashAndCashEquivalentsAtCarryingValue", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+        "debt_tags": ["LongTermDebt", "LongTermDebtCurrent"],
+        "retention": {"kind": "not disclosed", "value": None, "period": None,
+                      "note": "Salesforce reports revenue attrition, not NRR"},
+        "view": "HOLD", "conviction": 2,
+        "thesis": "Agentforce is credible: $900M+ pipeline, 5K+ deals. Bull case requires "
+                  "consumption revenue to show up in FY26 numbers.",
+        "bull": "Agentforce + Data Cloud flywheel. FCF margin 33% = exceptional cash at scale",
+        "bear": "Only 9% growth on $37.9B base. Agentforce revenue not yet in reported metrics",
     },
     {
-        "ticker":       "NOW",
-        "name":         "ServiceNow",
-        "view":         "BUY",
-        "conviction":   4,
-        "ltm_rev":      10.98,
-        "rev_growth":   22,
-        "nrr":          99,         # 99% renewal rate
-        "gross_margin": 80,
-        "fcf_margin":   30,
-        "ev_ntm_rev":   13.0,
-        "thesis":       "Best enterprise AI monetization in SaaS. Now Assist 150%+ QoQ. "
-                        "cRPO $10.3B gives unmatched forward revenue visibility.",
-        "bull":         "Now Assist ACV growing 150%+ QoQ; cRPO $10.3B; 99% renewal rate",
-        "bear":         "Multiple expensive at 13x — any growth decel compresses hard",
-        "watch":        "Q1 earnings Apr 23–24 — cRPO growth and Now Assist deal count",
-        "next_earnings":"Apr 23–24, 2026",
+        "ticker": "NOW", "name": "ServiceNow", "cik": 1373715,
+        "cash_tags": ["CashAndCashEquivalentsAtCarryingValue", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+        "debt_tags": ["LongTermDebt", "CommercialPaper"],
+        "retention": {"kind": "renewal rate", "value": 99, "period": "2025-12-31"},
+        "view": "BUY", "conviction": 4,
+        "thesis": "Best enterprise AI monetization in SaaS. Now Assist 150%+ QoQ. "
+                  "cRPO $10.3B gives unmatched forward revenue visibility.",
+        "bull": "Now Assist ACV growing 150%+ QoQ, cRPO $10.3B, 99% renewal rate",
+        "bear": "Multiple expensive at 13x. Any growth decel compresses hard",
     },
     {
-        "ticker":       "DDOG",
-        "name":         "Datadog",
-        "view":         "BUY",
-        "conviction":   3,
-        "ltm_rev":      2.68,
-        "rev_growth":   26,
-        "nrr":          120,
-        "gross_margin": 81,
-        "fcf_margin":   23,
-        "ev_ntm_rev":   13.0,
-        "thesis":       "Picks-and-shovels on AI infrastructure. Every AI workload needs "
-                        "monitoring — Datadog dominates that layer. NRR 120% = strongest expansion engine.",
-        "bull":         "NRR 120%; AI Observability = new TAM; 26% growth accelerating with AI infra spend",
-        "bear":         "Hyperscalers may build in-house observability; LLM cost optimization risk",
-        "watch":        "Q1 earnings May 7–9 — NRR stability and AI product bookings",
-        "next_earnings":"May 7–9, 2026",
+        "ticker": "DDOG", "name": "Datadog", "cik": 1561550,
+        "cash_tags": ["CashAndCashEquivalentsAtCarryingValue", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+        "debt_tags": ["ConvertibleNotesPayableCurrent", "ConvertibleLongTermNotesPayable"],
+        "retention": {"kind": "NRR", "value": 120, "period": "2025-12-31"},
+        "view": "BUY", "conviction": 3,
+        "thesis": "Picks-and-shovels on AI infrastructure. Every AI workload needs "
+                  "monitoring, and Datadog dominates that layer. NRR 120% = strongest expansion engine.",
+        "bull": "NRR 120%, AI Observability = new TAM, 26% growth accelerating with AI infra spend",
+        "bear": "Hyperscalers might build in-house observability. LLM cost optimization risk",
     },
     {
-        "ticker":       "SNOW",
-        "name":         "Snowflake",
-        "view":         "WATCH",
-        "conviction":   2,
-        "ltm_rev":      3.44,
-        "rev_growth":   29,
-        "nrr":          131,
-        "gross_margin": 70,
-        "fcf_margin":   29,
-        "ev_ntm_rev":   12.0,
-        "thesis":       "Best NRR (131%) and fastest growth (29%) in the universe, but CEO transition "
-                        "risk and Apache Iceberg interoperability may erode the proprietary moat.",
-        "bull":         "NRR 131%; Cortex AI + Snowpark moving up the value chain",
-        "bear":         "CEO transition; Iceberg reduces lock-in; lowest gross margin (70%) in universe",
-        "watch":        "FY27 guidance and Cortex ARR disclosure — need evidence of platform stickiness",
-        "next_earnings":"May 21, 2026 (est.)",
+        "ticker": "SNOW", "name": "Snowflake", "cik": 1640147,
+        "cash_tags": ["CashAndCashEquivalentsAtCarryingValue", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+        "debt_tags": ["ConvertibleDebtCurrent", "ConvertibleDebtNoncurrent"],
+        "retention": {"kind": "NRR", "value": 131, "period": "2026-01-31"},
+        "view": "WATCH", "conviction": 2,
+        "thesis": "Best NRR (131%) and fastest growth (29%) in the universe, but CEO transition "
+                  "risk and Apache Iceberg interoperability might erode the proprietary moat.",
+        "bull": "NRR 131%. Cortex AI + Snowpark moving up the value chain",
+        "bear": "CEO transition. Iceberg reduces lock-in. Lowest gross margin (70%) in universe",
     },
     {
-        "ticker":       "ADBE",
-        "name":         "Adobe",
-        "view":         "HOLD",
-        "conviction":   2,
-        "ltm_rev":      23.77,
-        "rev_growth":   11,
-        "nrr":          110,
-        "gross_margin": 88,
-        "fcf_margin":   43,
-        "ev_ntm_rev":   6.5,
-        "thesis":       "The paradox: best FCF margin (43%) and gross margin (88%) in the universe, "
-                        "but faces structural risk from AI image generation commoditizing creative work.",
-        "bull":         "FCF 43%; Firefly 16B+ images; AI-influenced ARR >$5B; gross margin 88%",
-        "bear":         "Midjourney/DALL-E commoditizing from below; Figma blocked; only 11% growth",
-        "watch":        "Firefly monetization rate — does it reach $2B ARR by FY26?",
-        "next_earnings":"Jun 12, 2026 (est.)",
+        "ticker": "ADBE", "name": "Adobe", "cik": 796343,
+        "cash_tags": ["CashCashEquivalentsAndShortTermInvestments"],
+        "debt_tags": ["LongTermDebt", "DebtCurrent"],
+        "retention": {"kind": "not disclosed", "value": None, "period": None,
+                      "note": "Adobe does not report NRR"},
+        "view": "HOLD", "conviction": 2,
+        "thesis": "The paradox: best FCF margin (43%) and gross margin (88%) in the universe, "
+                  "but faces structural risk from AI image generation commoditizing creative work.",
+        "bull": "FCF 43%, Firefly 16B+ images, AI-influenced ARR >$5B, gross margin 88%",
+        "bear": "Midjourney/DALL-E commoditizing from below. Figma blocked. Only 11% growth",
     },
 ]
 
-# ─────────────────────────────────────────────────────────────
-# LIVE DATA — Yahoo Finance (no API key)
-# ─────────────────────────────────────────────────────────────
 
-def get_live_quote(symbol: str) -> Optional[dict]:
-    """Pull latest price, change %, and 52-week range from Yahoo Finance."""
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-    params = {"interval": "1d", "range": "5d"}
-    try:
-        resp = requests.get(url, headers=HEADERS, params=params, timeout=10)
-        resp.raise_for_status()
-        meta = resp.json()["chart"]["result"][0]["meta"]
-        price = meta.get("regularMarketPrice") or meta.get("previousClose", 0)
-        prev  = meta.get("chartPreviousClose") or meta.get("previousClose", price)
-        w52_high = meta.get("fiftyTwoWeekHigh")
-        w52_low  = meta.get("fiftyTwoWeekLow")
-        chg_pct  = ((price - prev) / prev * 100) if prev else 0
-        from_high = ((price - w52_high) / w52_high * 100) if w52_high else None
-        return {
-            "price":      price,
-            "change_pct": chg_pct,
-            "52w_high":   w52_high,
-            "52w_low":    w52_low,
-            "from_high":  from_high,
-        }
-    except Exception as e:
-        return {"error": str(e)}
+def fmt_pct(x, signed=False, nd=1):
+    if x is None:
+        return "n/a"
+    return f"{x:+.{nd}f}%" if signed else f"{x:.{nd}f}%"
 
-# ─────────────────────────────────────────────────────────────
-# CALCULATIONS
-# ─────────────────────────────────────────────────────────────
-
-def rule_of_40(co: dict) -> int:
-    return co["rev_growth"] + co["fcf_margin"]
-
-def rule_of_40_grade(score: int) -> str:
-    if score >= 60: return "ELITE"
-    if score >= 50: return "STRONG"
-    if score >= 40: return "GOOD"
-    return "WATCH"
-
-def conviction_bar(n: int, total: int = 5) -> str:
-    return "●" * n + "○" * (total - n)
-
-def chg_arrow(pct: float) -> str:
-    return f"▲ +{pct:.2f}%" if pct >= 0 else f"▼  {pct:.2f}%"
-
-VIEW_COLORS = {"BUY": "BUY ▲", "HOLD": "HOLD →", "WATCH": "WATCH ▼"}
-
-# ─────────────────────────────────────────────────────────────
-# REPORT
-# ─────────────────────────────────────────────────────────────
 
 def run():
-    now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
-    W = 78
+    today = date.today()
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    W = 96
+    line = "-" * W
+    rows = ["=" * W, "SAAS COVERAGE MONITOR   HUBS / CRM / NOW / DDOG / SNOW / ADBE",
+            f"Generated {now_str}", "=" * W]
+    stale = []
 
-    def line(char="─"): return char * W
-
-    rows = []
-    rows += [
-        "=" * W,
-        "JESSICA YANG — SAAS COVERAGE MONITOR",
-        f"6-Company Universe: HUBS · CRM · NOW · DDOG · SNOW · ADBE",
-        f"Generated: {now_str}",
-        "Coverage started: September 2025  |  Fundamentals: Q4 2025 / FY2025 earnings",
-        "=" * W,
-    ]
-
-    # ── 1. LIVE PRICE SNAPSHOT ───────────────────────────────
-    rows += ["", line(), " LIVE PRICE SNAPSHOT", line()]
-    rows.append(f"  {'TICKER':<7} {'NAME':<14} {'PRICE':>9} {'DAY CHG':>10}  {'52W RANGE':>22}  {'FROM HIGH':>10}  VIEW")
-    rows.append(f"  {'-'*7} {'-'*14} {'-'*9} {'-'*10}  {'-'*22}  {'-'*10}  {'-'*8}")
-
-    quotes = {}
+    data = {}
     for co in COVERAGE:
-        q = get_live_quote(co["ticker"])
-        quotes[co["ticker"]] = q
-        time.sleep(0.3)
+        t = co["ticker"]
+        q = edgar.get_quote(t)
+        try:
+            f = edgar.fundamentals(co["cik"], co["cash_tags"], co["debt_tags"])
+        except Exception as e:
+            f = {"error": str(e)}
+        try:
+            n = edgar.next_report_estimate(co["cik"])
+        except Exception as e:
+            n = {"error": str(e)}
+        data[t] = (q, f, n)
+        if "period_end" in f and edgar.days_old(f["period_end"]) > edgar.STALE_FILING_DAYS:
+            stale.append(f"{t} fundamentals: period ended {f['period_end']}, a newer 10-Q should exist")
+        r = co["retention"]
+        if r["period"] and edgar.days_old(r["period"]) > edgar.STALE_NOTE_DAYS:
+            stale.append(f"{t} {r['kind']} {r['value']}%: hand-entered for period ending {r['period']}")
+    if edgar.days_old(THESIS_AS_OF) > edgar.STALE_NOTE_DAYS:
+        stale.append(f"Theses and views: written {THESIS_AS_OF}, {edgar.days_old(THESIS_AS_OF)} days ago")
 
+    if stale:
+        rows += ["", "!" * W, " STALE: these inputs are more than a quarter old. Update them before using the report.", "!" * W]
+        rows += [f"  * {s}" for s in stale]
+
+    # 1. Prices
+    rows += ["", line, " PRICES   Yahoo Finance, day change = last close vs prior close", line,
+             f"  {'TICKER':<7}{'NAME':<12}{'PRICE':>10}{'DAY':>9}{'52W LOW':>10}{'52W HIGH':>10}{'FROM HIGH':>11}  VIEW"]
+    for co in COVERAGE:
+        q = data[co["ticker"]][0]
         if "error" in q:
-            rows.append(f"  {co['ticker']:<7} {co['name']:<14}  ⚠  {q['error']}")
+            rows.append(f"  {co['ticker']:<7}{co['name']:<12}  price unavailable: {q['error']}")
             continue
+        rows.append(f"  {co['ticker']:<7}{co['name']:<12}{q['price']:>10,.2f}{fmt_pct(q['change_pct'], True, 2):>9}"
+                    f"{q['52w_low']:>10,.0f}{q['52w_high']:>10,.0f}{fmt_pct(q['from_high'], True):>11}  {co['view']}")
 
-        price_str   = f"${q['price']:>8,.2f}"
-        chg_str     = chg_arrow(q["change_pct"])
-        w52_str     = f"${q['52w_low']:,.0f}–${q['52w_high']:,.0f}" if q["52w_high"] else "N/A"
-        high_str    = f"{q['from_high']:+.1f}%" if q["from_high"] is not None else "N/A"
-        view_str    = co["view"]
-        rows.append(f"  {co['ticker']:<7} {co['name']:<14} {price_str} {chg_str:>10}  {w52_str:>22}  {high_str:>10}  {view_str}")
-
-    # ── 2. FUNDAMENTALS TABLE ────────────────────────────────
-    rows += ["", line(), " FUNDAMENTALS  (as of Q4 2025 / FY2025 earnings)", line()]
-    rows.append(f"  {'TICKER':<7} {'LTM REV':>9} {'GROWTH':>7} {'NRR':>6} {'GM':>5} {'FCF':>5} {'EV/NTM':>7} {'R40':>5} {'GRADE':<8} {'CONVICTION'}")
-    rows.append(f"  {'-'*7} {'-'*9} {'-'*7} {'-'*6} {'-'*5} {'-'*5} {'-'*7} {'-'*5} {'-'*8} {'-'*14}")
-
+    # 2. Fundamentals + live valuation
+    rows += ["", line,
+             " FUNDAMENTALS AND VALUATION   SEC XBRL from each company's latest 10-Q or 10-K, priced live", line,
+             f"  {'TICKER':<7}{'PERIOD END':<12}{'LTM REV':>9}{'Q YOY':>8}{'GM':>7}{'FCF %':>7}{'R40':>5}"
+             f"{'EV $B':>8}{'EV/LTM':>8}{'EV/NTM*':>9}  RETENTION"]
+    vals = {}
     for co in COVERAGE:
-        r40   = rule_of_40(co)
-        grade = rule_of_40_grade(r40)
+        t = co["ticker"]
+        q, f, _ = data[t]
+        r = co["retention"]
+        ret = f"{r['kind']} {r['value']}%" if r["value"] else f"{r['kind']}"
+        if "error" in f:
+            rows.append(f"  {t:<7}EDGAR unavailable: {f['error']}")
+            continue
+        ev = None
+        if "price" in q and f["diluted_shares"]:
+            ev = q["price"] * f["diluted_shares"] + f["debt"] - f["cash"]
+        ntm = f["ltm_rev"] * (1 + f["q_rev_growth"] / 100) if f["q_rev_growth"] is not None else None
+        r40 = (f["q_rev_growth"] or 0) + (f["fcf_margin"] or 0)
+        vals[t] = {"ev_ltm": ev / f["ltm_rev"] if ev else None, "ev_ntm": ev / ntm if ev and ntm else None, **f, "r40": r40}
         rows.append(
-            f"  {co['ticker']:<7} "
-            f"${co['ltm_rev']:>6.2f}B "
-            f"{co['rev_growth']:>5}%  "
-            f"{co['nrr']:>4}%  "
-            f"{co['gross_margin']:>3}%  "
-            f"{co['fcf_margin']:>3}%  "
-            f"{co['ev_ntm_rev']:>5.1f}x  "
-            f"{r40:>3}   "
-            f"{grade:<8} "
-            f"{conviction_bar(co['conviction'])}"
-        )
-
-    # ── 3. UNIVERSE AVERAGES ─────────────────────────────────
-    rows += ["", line(), " UNIVERSE AVERAGES", line()]
-    avg_growth  = sum(c["rev_growth"]  for c in COVERAGE) / len(COVERAGE)
-    avg_nrr     = sum(c["nrr"]        for c in COVERAGE) / len(COVERAGE)
-    avg_gm      = sum(c["gross_margin"]for c in COVERAGE) / len(COVERAGE)
-    avg_fcf     = sum(c["fcf_margin"]  for c in COVERAGE) / len(COVERAGE)
-    avg_ev      = sum(c["ev_ntm_rev"]  for c in COVERAGE) / len(COVERAGE)
-    avg_r40     = sum(rule_of_40(c)   for c in COVERAGE) / len(COVERAGE)
-    buy_count   = sum(1 for c in COVERAGE if c["view"] == "BUY")
-    hold_count  = sum(1 for c in COVERAGE if c["view"] == "HOLD")
-    watch_count = sum(1 for c in COVERAGE if c["view"] == "WATCH")
-
+            f"  {t:<7}{f['period_end']:<12}{f['ltm_rev'] / 1e9:>8.2f}B{fmt_pct(f['q_rev_growth']):>8}"
+            f"{fmt_pct(f['gross_margin'], nd=0):>7}{fmt_pct(f['fcf_margin'], nd=0):>7}{r40:>5.0f}"
+            f"{(ev or 0) / 1e9:>8.1f}{vals[t]['ev_ltm'] or 0:>7.1f}x{vals[t]['ev_ntm'] or 0:>8.1f}x  {ret}")
     rows += [
-        f"  Avg Revenue Growth : {avg_growth:.1f}%",
-        f"  Avg NRR            : {avg_nrr:.0f}%",
-        f"  Avg Gross Margin   : {avg_gm:.0f}%",
-        f"  Avg FCF Margin     : {avg_fcf:.1f}%",
-        f"  Avg EV / NTM Rev   : {avg_ev:.1f}x  (2021 peak ~20x · 2022 trough ~5x)",
-        f"  Avg Rule of 40     : {avg_r40:.0f}",
-        f"  Ratings            : {buy_count} BUY · {hold_count} HOLD · {watch_count} WATCH",
+        "",
+        "  Q YOY   latest quarter revenue vs the same quarter a year earlier",
+        "  FCF %   LTM operating cash flow minus capex and capitalized software, over LTM revenue",
+        "  R40     Rule of 40 = Q YOY growth + FCF margin",
+        "  EV      live price x diluted weighted shares (latest quarter) + debt - cash and current investments",
+        "  NTM*    estimated as LTM revenue x (1 + Q YOY). A growth extrapolation, not consensus or guidance",
+        "",
+        "  Balance-sheet tags used for EV:",
     ]
+    for t, v in vals.items():
+        rows.append(f"    {t:<5} cash: {', '.join(v['cash_tags']) or 'none'}   debt: {', '.join(v['debt_tags']) or 'none reported'}")
 
-    # ── 4. THESIS TRACKER ────────────────────────────────────
-    rows += ["", line(), " THESIS TRACKER", line()]
+    # 3. Universe averages
+    nrr = [co["retention"]["value"] for co in COVERAGE if co["retention"]["kind"] == "NRR"]
+    v = list(vals.values())
+    avg = lambda k: sum(x[k] for x in v if x[k] is not None) / max(1, sum(1 for x in v if x[k] is not None))
+    rows += ["", line, " UNIVERSE AVERAGES (simple, equal-weighted)", line,
+             f"  Q YOY revenue growth  {avg('q_rev_growth'):.1f}%",
+             f"  Gross margin          {avg('gross_margin'):.0f}%",
+             f"  FCF margin            {avg('fcf_margin'):.1f}%",
+             f"  EV / LTM revenue      {avg('ev_ltm'):.1f}x",
+             f"  Rule of 40            {avg('r40'):.0f}",
+             f"  NRR                   {sum(nrr) / len(nrr):.0f}%  (NRR reporters only: "
+             f"{', '.join(co['ticker'] for co in COVERAGE if co['retention']['kind'] == 'NRR')}. "
+             "ServiceNow's renewal rate is a different metric and is left out)"]
+
+    # 4. Thesis tracker
+    rows += ["", line, f" THESIS TRACKER   written {THESIS_AS_OF}, figures in the text are as of then", line]
     for co in COVERAGE:
-        view_tag = f"[{co['view']}]"
-        rows += [
-            f"",
-            f"  {co['ticker']} — {co['name']}  {view_tag}  {conviction_bar(co['conviction'])}",
-            f"  Thesis : {co['thesis']}",
-            f"  Bull   : {co['bull']}",
-            f"  Bear   : {co['bear']}",
-            f"  Watch  : {co['watch']}",
-            f"  Next ER: {co['next_earnings']}",
-        ]
+        rows += ["", f"  {co['ticker']} {co['name']}  [{co['view']}]  conviction {co['conviction']}/5",
+                 f"    Thesis  {co['thesis']}", f"    Bull    {co['bull']}", f"    Bear    {co['bear']}"]
 
-    # ── 5. UPCOMING EARNINGS CALENDAR ───────────────────────
-    rows += ["", line(), " EARNINGS CALENDAR — Q1 2026 SEASON", line()]
-    calendar = [
-        ("Apr 23–24", "NOW",  "ServiceNow Q1 2026",          "HIGH", "Now Assist ACV · cRPO growth"),
-        ("May 6–8",   "HUBS", "HubSpot Q1 2026",             "HIGH", "RPO inflection · NRR floor"),
-        ("May 7–9",   "DDOG", "Datadog Q1 2026",             "HIGH", "NRR stability · AI product bookings"),
-        ("May 21",    "SNOW", "Snowflake Q1 FY27",           "MED",  "Cortex AI ARR · gross margin"),
-        ("May 28",    "CRM",  "Salesforce Q1 FY27",          "MED",  "Agentforce consumption revenue"),
-        ("Jun 12",    "ADBE", "Adobe Q2 FY2026",             "MED",  "Firefly monetization rate"),
-    ]
-    rows.append(f"  {'DATE':<12} {'TICKER':<6} {'EVENT':<32} {'PRIORITY':<8} WHAT TO WATCH")
-    rows.append(f"  {'-'*12} {'-'*6} {'-'*32} {'-'*8} {'-'*30}")
-    for date, ticker, event, priority, watch in calendar:
-        rows.append(f"  {date:<12} {ticker:<6} {event:<32} {priority:<8} {watch}")
+    # 5. Reporting calendar from filing cadence
+    rows += ["", line, " NEXT REPORTS   estimated from EDGAR filing cadence, confirm on the IR page", line,
+             f"  {'TICKER':<7}{'LAST FILING':<22}{'PERIOD':<12}{'NEXT (EST.)':<13}"]
+    for co in COVERAGE:
+        n = data[co["ticker"]][2]
+        if "error" in n:
+            rows.append(f"  {co['ticker']:<7}unavailable: {n['error']}")
+            continue
+        flag = "  (estimate passed, filing due any day)" if date.fromisoformat(n["next_est"]) < today else ""
+        rows.append(f"  {co['ticker']:<7}{n['last_form'] + ' ' + n['last_filed']:<22}{n['last_period']:<12}{n['next_est']:<13}{flag}")
 
-    # ── 6. TALKING POINTS ────────────────────────────────────
-    rows += [
-        "",
-        line(),
-        " THIS WEEK'S TALKING POINTS (for networking calls / interviews)",
-        line(),
-        "  1. \"I track a 6-company SaaS coverage universe — ServiceNow earnings Apr 23 is the",
-        "      first real data point on whether GenAI ACV growth sustained its Q4 trajectory.\"",
-        "",
-        "  2. \"The most interesting valuation debate in my coverage is Adobe — best FCF margin",
-        "      (43%) and gross margins (88%) in the universe, but the market is pricing in",
-        "      existential risk from AI image generation commoditizing the creative layer.\"",
-        "",
-        "  3. \"Datadog has the strongest NRR at 120% — every new AI workload is incremental",
-        "      revenue for them. It's the picks-and-shovels play on AI infrastructure.\"",
-        "",
-        line(),
-        " HOW TO USE THIS SCRIPT",
-        line(),
-        "  Run every Sunday before your week starts:",
-        "      python saas_coverage_monitor.py",
-        "",
-        "  Update quarterly after earnings (search 'FUNDAMENTALS UPDATE' in this file).",
-        "  Source: Yahoo Finance (live prices) + company IR pages (quarterly fundamentals).",
-        "",
-        "  GitHub: https://github.com/jessieyang22/saas-coverage-dashboard",
-        "  Dashboard: https://www.perplexity.ai/computer/a/saas-coverage-dashboard-jessic-CalNlwptQwWKApDLT1E3vA",
-        "=" * W,
-        f"Generated: {now_str}",
-        "=" * W,
-    ]
-
+    rows += ["", "=" * W, "Sources: Yahoo Finance chart API (prices), SEC EDGAR companyfacts and submissions APIs (fundamentals, filings).",
+             "=" * W]
     report = "\n".join(rows)
     print(report)
-
     fname = f"saas_report_{datetime.now().strftime('%Y%m%d_%H%M')}.txt"
-    with open(fname, "w") as f:
-        f.write(report)
-    print(f"\n✅  Report saved to {fname}")
-
+    with open(fname, "w") as fh:
+        fh.write(report)
+    print(f"\nSaved {fname}")
     return report
 
 

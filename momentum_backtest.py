@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """
-Jessica Yang — S&P 500 Momentum Factor Backtest
-=================================================
+S&P 500 Momentum Factor Backtest (methods demo)
+================================================
+This is a methods demo, not a strategy. The universe is 50 large caps picked
+from today's S&P 500, so it carries survivorship and look-ahead bias, and five
+years of monthly data is about 60 observations. On that sample the long-short
+spread was negative. The point is the mechanics: 12-1 formation, decile sorts,
+monthly rebalance, and Sharpe and drawdown reporting.
+
 Strategy: Classic 12-1 momentum (12-month return, skip last month).
   - At the start of each month, rank all S&P 500 stocks by their
     prior 12-month return (skipping the most recent month).
@@ -22,10 +28,8 @@ Output:
     - Saved: momentum_backtest_results.png
 
 Background reading:
-    Jegadeesh & Titman (1993) "Returns to Buying Winners and Selling Losers"
-    — the original momentum paper. Strategy has held up out-of-sample for 30+ years.
-
-Author: Jessica Yang | github.com/jessieyang22/finance-tools
+    Jegadeesh & Titman (1993) "Returns to Buying Winners and Selling Losers",
+    the original momentum paper.
 """
 
 import sys
@@ -58,9 +62,9 @@ TOP_DECILE       = 0.10       # Long top 10%
 BOTTOM_DECILE    = 0.10       # Short bottom 10%
 BENCHMARK        = "^GSPC"    # S&P 500
 
-# S&P 500 sample — 50 liquid large-caps across sectors
-# Using a representative cross-section rather than all 500
-# (keeps runtime fast; methodology is identical at full scale)
+# 50 liquid large caps across sectors, chosen from the CURRENT index.
+# Stocks that fell out of the index over the window are missing, which biases
+# returns up. A real test needs point-in-time index membership.
 SP500_SAMPLE = [
     # Technology
     "AAPL", "MSFT", "NVDA", "GOOGL", "META", "AVGO", "ORCL", "CRM", "ADBE", "NOW",

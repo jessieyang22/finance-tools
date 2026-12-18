@@ -7,145 +7,87 @@ New projects with archived real data, reproducible reports, and numerical valida
 - [Options pricing and hedge sensitivities](strats/reports/options-pricing/README.md) uses real Cboe SPXW quotes for implied volatility, Greeks, smile validation, and local hedge sizing.
 - [Treasury curve and bond risk](strats/reports/treasury-risk/README.md) uses official rate history and actual Treasury notes for valuation, DV01, key-rate risk, and historical-shock repricing.
 
-[Run both projects and inspect methodology](strats/README.md). The new projects are self-contained under `strats/`; the older scripts below have separate assumptions and were not audited as part of this work.
+[Run both projects and inspect methodology](strats/README.md). They are self-contained under `strats/`. The SaaS scripts below are separate and share nothing with them.
 
 ---
 
-Python scripts I built to systematize my equity research process. No API keys required — all data from free public sources (Yahoo Finance, SEC EDGAR, FRED).
+## SaaS coverage scripts
 
-**Coverage universe:** HUBS · CRM · NOW · DDOG · SNOW · ADBE
-
----
-
-## Scripts
-
-### `saas_coverage_monitor.py` — Weekly SaaS coverage report
-Pulls live prices and outputs a full coverage report: price snapshot, fundamentals table, Rule of 40 scoring, per-company thesis tracker, and earnings calendar.
+Three scripts that track a six-company SaaS universe (HUBS, CRM, NOW, DDOG, SNOW, ADBE) from free public sources. No API keys. They share one data layer, [`edgar.py`](edgar.py).
 
 ```bash
+pip install requests
+export SEC_USER_AGENT="Your Name your@email.com"   # SEC asks every client to identify itself
 python saas_coverage_monitor.py
-```
-
-**Output:**
-```
-══════════════════════════════════════════════════════════════════════════
-JESSICA YANG — SAAS COVERAGE MONITOR
-6-Company Universe: HUBS · CRM · NOW · DDOG · SNOW · ADBE
-Generated: Wednesday, April 01, 2026 at 08:00 AM
-══════════════════════════════════════════════════════════════════════════
-
-── LIVE PRICE SNAPSHOT
-  TICKER  NAME           PRICE     DAY CHG       52W RANGE     FROM HIGH  VIEW
-  HUBS    HubSpot        $242.79   ▲ +1.98%      $207–$683       -64.4%   BUY
-  CRM     Salesforce     $186.24   ▲ +2.35%      $175–$296       -37.1%   HOLD
-  NOW     ServiceNow     $871.50   ▼  -0.44%     $726–$1128      -22.7%   BUY
-  ...
-
-── FUNDAMENTALS  (Q4 2025 / FY2025 earnings)
-── UNIVERSE AVERAGES
-── THESIS TRACKER
-── EARNINGS CALENDAR
-── TALKING POINTS
-```
-
-Auto-saves a timestamped `.txt` report. Run every Sunday before the week starts.
-
----
-
-### `market_macro_monitor.py` — Weekly market & macro snapshot
-Pulls equity indices, Treasury rates, VIX, yield curve interpretation, and upcoming macro calendar.
-
-```bash
+python saas_sec_monitor.py --days 14
 python market_macro_monitor.py
 ```
 
-**Covers:**
-- S&P 500, Nasdaq, Russell 2000 — live prices + week change
-- 10Y / 2Y Treasury rates, yield curve spread + interpretation
-- VIX
-- SaaS / Tech sector context (BVP Cloud Index proxy)
-- Upcoming FOMC dates and implied rate path
-- Earnings this week across the coverage universe
+### What is live and what is typed in
 
-Data sources: Yahoo Finance, FRED (St. Louis Fed), Finviz.
+| Field | Source | How fresh |
+|---|---|---|
+| Price, day change, 52-week range | Yahoo Finance chart API | every run |
+| LTM revenue, quarterly YoY growth, gross margin, FCF margin | SEC XBRL companyfacts, latest 10-Q or 10-K | every run, dated by period end |
+| Diluted shares, cash, debt | SEC XBRL, same filing | every run |
+| EV / LTM revenue, EV / NTM revenue | computed from the two rows above | every run |
+| Retention metric (NRR or renewal rate) | typed in from earnings releases | has an `as_of` period |
+| Thesis, bull, bear, view | written by me | has an `as_of` date |
+
+Anything typed in carries a date. If a period end is more than a quarter old, the report opens with a STALE banner listing each stale input. On 2026-12-18 the banner flags the retention metrics (periods ending Dec 2025 and Jan 2026) and the theses (written 2026-04-01).
+
+### What changed in December 2026, and why
+
+The April version had fundamentals and multiples typed in from Q4 2025 releases next to live prices. By December that meant a live HubSpot price 60% below its 52-week high sitting next to an April multiple of 9.0x EV/NTM revenue. Repriced live on 2026-12-18 from the September 10-Q, HubSpot is at 1.9x EV/LTM and 1.6x EV/NTM.
+
+| Fix | Before | After |
+|---|---|---|
+| Fundamentals | hardcoded from Q4 2025 | pulled from each company's latest 10-Q or 10-K on every run |
+| EV / NTM revenue | typed in (HUBS 9.0x) | live price x diluted shares + debt - cash, over NTM revenue |
+| Day change | `chartPreviousClose` with a 5-day window, which is the close before the window, so it was a five-day move | last daily close vs the one before it |
+| ServiceNow retention | 99% renewal rate averaged with Datadog's 120% NRR | labeled by kind, and only NRR goes into the average. Salesforce and Adobe don't report NRR, so they show "not disclosed" instead of a number |
+| Earnings calendar | Q1 2026 dates typed in | estimated from each company's 10-Q/10-K filing cadence |
+| SEC monitor | Datadog under CIK 1659166, which is not Datadog | CIK 1561550, shared with the coverage monitor so they can't drift |
+
+NTM revenue is an estimate, LTM revenue x (1 + latest quarter YoY growth). It is a growth extrapolation, not consensus or guidance, and the report says so. Consensus isn't available free.
+
+### Validation
+
+- Each company's cash and debt come from an explicit list of XBRL tags, and the report prints every tag and value it used. Generic tags missed Snowflake's convertible notes. Mapping `ConvertibleDebtCurrent` and `ConvertibleDebtNoncurrent` picked up $885M and $5,387M at the October 31, 2026 balance sheet.
+- Only balance-sheet values dated exactly at the latest period end count, so a note that was repaid years ago can't leak into EV.
+- 10-Q cash flows are year to date, so LTM is built as last fiscal year + current YTD - prior-year YTD. Q4 revenue, which a 10-K doesn't report, is the full year minus the nine-month YTD.
+
+### `saas_coverage_monitor.py`
+Prices, fundamentals and live multiples, universe averages, the thesis tracker, and estimated next report dates. Saves a timestamped `.txt`.
+
+### `saas_sec_monitor.py`
+New 10-Q, 10-K, and 8-K filings in the lookback window, each with a direct link to the filing on EDGAR.
+
+### `market_macro_monitor.py`
+Index and VIX levels with day change, the 10Y and 2Y Treasury yields and their spread from Treasury's daily par curve, effective fed funds from FRED, and the universe's next report estimates. Every number prints with its date.
 
 ---
 
-### `saas_sec_monitor.py` — SEC EDGAR filing alert
-Checks SEC EDGAR for new 10-Q, 10-K, and 8-K filings from the coverage universe. Run weekly or before earnings season.
+## `momentum_backtest.py`: a methods demo, not a strategy
 
-```bash
-python saas_sec_monitor.py              # Check all 6 companies
-python saas_sec_monitor.py --ticker NOW # Check a single ticker
-python saas_sec_monitor.py --days 14    # Extend lookback window to 14 days
-```
-
-**Uses:** Official SEC EDGAR API (`data.sec.gov`) — free, no key needed. Respects rate limits (0.5s delay between requests as required by SEC).
-
----
-
-### `momentum_backtest.py` — S&P 500 momentum factor backtest
-Implements the classic **12-1 momentum strategy** (Jegadeesh & Titman, 1993): rank all stocks by their prior 12-month return (skipping the most recent month), go long the top decile, short the bottom decile, rebalance monthly.
+The classic 12-1 momentum sort (Jegadeesh and Titman, 1993): rank stocks by their prior 12-month return skipping the last month, long the top decile, short the bottom decile, rebalance monthly.
 
 ```bash
 pip install pandas numpy matplotlib yfinance
 python momentum_backtest.py
 ```
 
-**Output:**
-```
-Long-Only Momentum   → +23.8% annualized  (Sharpe 0.88)
-S&P 500 Buy & Hold   → +12.3% annualized  (Sharpe 0.54)
-Long-Short Alpha     → -12.0% vs. benchmark (short leg hurt in bull market)
-```
+Results from the original run (April 2026, five years of monthly data ending then):
 
-Generates a 4-panel dark-mode chart: cumulative returns, rolling Sharpe, drawdown, and return distribution. Outputs `momentum_backtest_results.png`.
+| Series | Annualized return | Sharpe |
+|---|---:|---:|
+| Long-only momentum | +23.8% | 0.88 |
+| S&P 500 buy and hold | +12.3% | 0.54 |
+| Long-short spread vs benchmark | -12.0% | |
 
-**Universe:** 50-stock S&P 500 cross-section | **Data:** Yahoo Finance (free) | **Window:** 5 years monthly
-
----
-
-## Setup
-
-```bash
-pip install requests
-```
-
-That's it. All three scripts use only `requests` plus Python's standard library.
+Read this as a test of the mechanics only. The universe is 50 large caps picked from today's S&P 500, so stocks that left the index over the window are missing (survivorship and look-ahead bias). Five years of monthly data is about 60 observations, and the long-short spread came out negative. A real test needs point-in-time index membership and a longer sample. The [portfolio-optimization](https://github.com/jessieyang22/portfolio-optimization) repo does the walk-forward version.
 
 ---
 
-## Updating after earnings
-
-Fundamentals in `saas_coverage_monitor.py` are hardcoded at the top of the file in the `COVERAGE` list. After each earnings release, update the relevant company's fields:
-
-```python
-{
-    "ticker":       "HUBS",
-    "ltm_rev":      3.13,      # Update to new LTM revenue
-    "rev_growth":   19,        # Update to new YoY growth %
-    "nrr":          105,       # Update NRR
-    "fcf_margin":   19,        # Update FCF margin
-    "ev_ntm_rev":   9.0,       # Update valuation multiple
-    "thesis":       "...",     # Update thesis narrative
-    ...
-}
-```
-
----
-
-## Q1 2026 Earnings Calendar
-
-| Date | Ticker | Event | Priority |
-|------|--------|-------|----------|
-| Apr 23–24 | NOW | ServiceNow Q1 2026 | HIGH |
-| May 6–8 | HUBS | HubSpot Q1 2026 | HIGH |
-| May 7–9 | DDOG | Datadog Q1 2026 | HIGH |
-| May 21 | SNOW | Snowflake Q1 FY27 | MED |
-| May 28 | CRM | Salesforce Q1 FY27 | MED |
-| Jun 12 | ADBE | Adobe Q2 FY26 | MED |
-
----
-
-*Jessica Yang · University of Florida, B.S. Statistics · Class of 2029*
+*Jessica Yang · University of Florida, Statistics, Economics, and Math · Class of 2029*
 *[linkedin.com/in/jessica-l-yang](https://www.linkedin.com/in/jessica-l-yang/)*
